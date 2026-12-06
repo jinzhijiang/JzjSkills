@@ -1,13 +1,16 @@
 #!/usr/bin/env bash
-# Countly Read API helper (self-hosted analytics.jzj.plus).
+# Countly Read & Crash-Management API helper (self-hosted analytics.jzj.plus).
 # Requires: bash, curl, python3.
 #
 # Usage:
 #   countly_query.sh list
 #   countly_query.sh event <name> [period]
+#   countly_query.sh range <name> <YYYY-MM-DD> <YYYY-MM-DD>
 #   countly_query.sh views [--period 30days] [--limit 100]
-#   countly_query.sh summary [period]
+#   countly_query.sh summary [--from YYYY-MM-DD --to YYYY-MM-DD]
 #   countly_query.sh crash <dashboard-url-or-crash-group-id>
+#   countly_query.sh crash-resolve <dashboard-url-or-crash-group-id>
+#   countly_query.sh crash-unresolve <dashboard-url-or-crash-group-id>
 #
 # Credentials resolve per project (see _project_config below):
 #   ~/.config/ai-ignore-config/<项目名>/countly.env
@@ -111,6 +114,30 @@ _query() {
     shift
   done
   curl -sS -G "${BASE}" "${args[@]}"
+}
+
+# Derive management write base (/i) from COUNTLY_BASE (default: https://analytics.jzj.plus/o -> .../i).
+_write_base() {
+  local b="${BASE%/}"
+  if [[ "${b}" == */o ]]; then
+    printf '%s/i' "${b%/o}"
+  else
+    printf '%s/i' "${b}"
+  fi
+}
+
+_parse_crash_id() {
+  local input="${1:-}"
+  local crash_id="${input}"
+  if [[ "${crash_id}" == *"/crashes/"* ]]; then
+    crash_id="${crash_id##*/crashes/}"
+  fi
+  crash_id="${crash_id%%[\?#/]*}"
+  if [[ -z "${crash_id}" ]]; then
+    echo "error: could not parse crash group id from: ${input}" >&2
+    return 2
+  fi
+  printf '%s' "${crash_id}"
 }
 
 _die_if_error() {
@@ -305,16 +332,8 @@ cmd_crash() {
     exit 2
   fi
 
-  local crash_id="${input}"
-  if [[ "${crash_id}" == *"/crashes/"* ]]; then
-    crash_id="${crash_id##*/crashes/}"
-  fi
-  crash_id="${crash_id%%[\?#/]*}"
-
-  if [[ -z "${crash_id}" ]]; then
-    echo "error: could not parse crash group id from: ${input}" >&2
-    exit 2
-  fi
+  local crash_id
+  crash_id="$(_parse_crash_id "${input}")" || exit 2
 
   # method=crashes&group=<id> returns the full crash-group detail document
   # (per-version / per-device / per-OS breakdowns + resource stats + recent
@@ -367,6 +386,8 @@ print("reports:        {}".format(data.get("reports", "-")))
 print("users:          {}".format(data.get("users", "-")))
 print("nonfatal:       {}".format(data.get("nonfatal", "-")))
 print("resolved:       {}".format(data.get("is_resolved", "-")))
+if data.get("resolved_version"):
+    print("resolved_ver:   {}".format(data.get("resolved_version")))
 print("first_seen:     {}".format(fmt_ts(data.get("startTs"))))
 print("last_seen:      {}".format(fmt_ts(data.get("lastTs"))))
 print("app_versions:   {}".format(top_counts(data.get("app_version"), transform=ver_key)))
@@ -406,6 +427,123 @@ print()
 print("stack:")
 print(html.unescape(str(data.get("error", ""))))
 ' "${crash_id}"
+}
+
+# Mutate a single crash group's resolution state via Dashboard management API:
+#   GET /i/crashes/resolve   -> sets is_resolved=true  (returns {"<id>":"<resolved_version>"})
+#   GET /i/crashes/unresolve -> sets is_resolved=false (returns {"result":"Success"})
+# Intentionally accepts only one explicit target crash group per call to avoid bulk accidents.
+_crash_mutate() {
+  local action="$1"; shift
+  local input="${1:-}"
+  if [[ -z "${input}" || $# -gt 1 ]]; then
+    echo "usage: countly_query.sh crash-${action} <dashboard-url-or-crash-group-id>" >&2
+    exit 2
+  fi
+
+  # If a full Dashboard URL was provided, ensure its app_id matches COUNTLY_APP_ID.
+  if [[ "${input}" == *"#/"*"/crashes/"* ]]; then
+    local url_app="${input#*#/}"
+    url_app="${url_app%%/crashes/*}"
+    if [[ -n "${url_app}" && "${url_app}" != "${APP_ID}" ]]; then
+      echo "error: URL app_id (${url_app}) does not match configured COUNTLY_APP_ID (${APP_ID}); pass --config for the matching project" >&2
+      exit 2
+    fi
+  fi
+
+  local crash_id
+  crash_id="$(_parse_crash_id "${input}")" || exit 2
+
+  # Pre-check: confirm the crash group exists in this app before mutating.
+  local before_raw before_state
+  before_raw="$(_query crashes "group=${crash_id}")"
+  before_state="$(python3 -c '
+import json, sys
+cid = sys.argv[1]
+try:
+    d = json.load(sys.stdin)
+except Exception as e:
+    print(f"error: failed to parse crash detail response: {e}", file=sys.stderr)
+    sys.exit(1)
+if not isinstance(d, dict) or "error" not in d or "name" not in d:
+    msg = d.get("result") if isinstance(d, dict) else None
+    print(f"error: crash group not found: {cid}", file=sys.stderr)
+    if msg:
+        print(f"  server: {msg}", file=sys.stderr)
+    sys.exit(3)
+print("true" if d.get("is_resolved") else "false")
+' "${crash_id}" <<< "${before_raw}")"
+
+  local args_json write_url raw_with_status write_body
+  args_json="$(python3 -c 'import json, sys; print(json.dumps({"crash_id": sys.argv[1], "app_id": sys.argv[2]}))' "${crash_id}" "${APP_ID}")"
+  write_url="$(_write_base)/crashes/${action}"
+
+  raw_with_status="$(curl -sS -w $'\n%{http_code}' -G "${write_url}" \
+    --data-urlencode "auth_token=${TOKEN}" \
+    --data-urlencode "app_id=${APP_ID}" \
+    --data-urlencode "args=${args_json}")"
+
+  write_body="$(python3 -c '
+import json, sys
+raw = sys.stdin.read().rstrip("\r\n")
+body, sep, code_str = raw.rpartition("\n")
+if not sep or not code_str.strip().isdigit():
+    print(f"error: unexpected response format: {raw}", file=sys.stderr)
+    sys.exit(1)
+code = int(code_str.strip())
+try:
+    data = json.loads(body)
+except Exception:
+    print(f"error: HTTP {code} non-JSON response: {body.strip()}", file=sys.stderr)
+    sys.exit(1)
+if code < 200 or code >= 300:
+    msg = data.get("result") if isinstance(data, dict) else body.strip()
+    print(f"error: HTTP {code}: {msg}", file=sys.stderr)
+    sys.exit(3)
+if isinstance(data, dict) and "result" in data and len(data) == 1:
+    res = str(data["result"])
+    if res.lower() != "success":
+        print(f"error: {res}", file=sys.stderr)
+        sys.exit(3)
+print(body.strip())
+' <<< "${raw_with_status}")"
+
+  # Post-check: re-read the crash group detail via Read API to verify final persisted state.
+  local after_raw
+  after_raw="$(_query crashes "group=${crash_id}")"
+  python3 -c '
+import html, json, sys
+cid, action, before, write_resp, app_id = sys.argv[1:6]
+expected = (action == "resolve")
+d = json.load(sys.stdin)
+if not isinstance(d, dict) or "is_resolved" not in d:
+    print(f"error: could not re-read crash group after {action}: {cid}", file=sys.stderr)
+    sys.exit(3)
+actual = bool(d.get("is_resolved"))
+name = html.unescape(str(d.get("name", "")))
+after_str = "true" if actual else "false"
+resolved_ver = d.get("resolved_version")
+print("crash_id:         {}".format(cid))
+print("app_id:           {}".format(app_id))
+print("name:             {}".format(name))
+print("action:           {}".format(action))
+print("resolved_before:  {}".format(before))
+print("resolved_after:   {}".format(after_str))
+if resolved_ver:
+    print("resolved_version: {}".format(resolved_ver))
+print("server_response:  {}".format(write_resp))
+if actual != expected:
+    print("error: expected is_resolved={}, got {}".format(expected, actual), file=sys.stderr)
+    sys.exit(3)
+' "${crash_id}" "${action}" "${before_state}" "${write_body}" "${APP_ID}" <<< "${after_raw}"
+}
+
+cmd_crash_resolve() {
+  _crash_mutate resolve "$@"
+}
+
+cmd_crash_unresolve() {
+  _crash_mutate unresolve "$@"
 }
 
 # Pull event constants from lib/core/services/countly_service.dart
@@ -531,12 +669,14 @@ main() {
     list)     shift; cmd_list "$@" ;;
     event)    shift; cmd_event "$@" ;;
     range)    shift; cmd_range "$@" ;;
-    views)    shift; cmd_views "$@" ;;
-    crash)    shift; cmd_crash "$@" ;;
-    summary)  shift; cmd_summary "$@" ;;
+    views)           shift; cmd_views "$@" ;;
+    crash)           shift; cmd_crash "$@" ;;
+    crash-resolve)   shift; cmd_crash_resolve "$@" ;;
+    crash-unresolve) shift; cmd_crash_unresolve "$@" ;;
+    summary)         shift; cmd_summary "$@" ;;
     "" | -h | --help)
       cat <<USAGE
-Countly Read API helper (analytics.jzj.plus)
+Countly Read & Crash-Management API helper (analytics.jzj.plus)
 
 Commands:
   list                                    List registered events + their segmentation keys
@@ -544,6 +684,8 @@ Commands:
   range <name> <YYYY-MM-DD> <YYYY-MM-DD>  Count an event in an inclusive date window
   views [--period 30days] [--limit 100]   List page views (name / total / unique / avg duration)
   crash <dashboard-url-or-crash-group-id> Fetch crash group summary + stack trace
+  crash-resolve <url-or-crash-group-id>   Mark a single crash group as resolved (/i/crashes/resolve)
+  crash-unresolve <url-or-crash-group-id> Mark a single crash group as unresolved (/i/crashes/unresolve)
   summary [--from YYYY-MM-DD --to YYYY-MM-DD]
                                           Cross-check code event constants with server data;
                                           when --from/--to omitted shows all-history totals
@@ -555,6 +697,12 @@ Options:
                     ~/.config/ai-ignore-config/<git-repo-name>/countly.env
                   One Countly instance hosts several apps, so credentials are kept
                   per project — a shared default would silently query the wrong app.
+
+NOTE on crash-resolve / crash-unresolve:
+      These are WRITE operations via Dashboard management endpoints (/i/crashes/*).
+      Only run them on an explicitly named crash group. Each call verifies the group
+      exists before writing, validates URL app_id (if a Dashboard URL is given), and
+      re-reads is_resolved afterward to confirm persistence.
 
 NOTE on views: /o?method=views REQUIRES an 'action' param. Without it the server returns
       {"data":[]} — that is a malformed query, NOT "no views were recorded". The 'views'

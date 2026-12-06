@@ -1,11 +1,11 @@
 ---
 name: countly-data-analysis
-description: Query and analyze Countly analytics/crash data via the self-hosted Read API at analytics.jzj.plus (multi-app：玩清单 flutter_todo、笔笔记账 flutter_bbjz 等). Use whenever the user asks about Countly, 打点 / 埋点数据、事件上报情况、页面浏览 views、crash 崩溃链接、analytics.jzj.plus、validating tracking events, checking event counts, comparing code-declared events with server-side data, diagnosing why an event has zero / abnormally high traffic, or fixing a bug from a Countly crash URL.
+description: Query, analyze, and manage Countly analytics/crash data via the self-hosted API at analytics.jzj.plus (multi-app：玩清单 flutter_todo、笔笔记账 flutter_bbjz 等). Use whenever the user asks about Countly, 打点 / 埋点数据、事件上报情况、页面浏览 views、crash 崩溃链接、标记崩溃已解决/取消解决、analytics.jzj.plus、validating tracking events, checking event counts, comparing code-declared events with server-side data, diagnosing why an event has zero / abnormally high traffic, fixing a bug from a Countly crash URL, or resolving/unresolving a crash group in Countly.
 ---
 
 # Countly Data Analysis
 
-自建 Countly：`https://analytics.jzj.plus`，**一个实例挂多个 App**（玩清单 `flutter_todo`、笔笔记账 `flutter_bbjz` …）。本 Skill 用于通过 **Read API** 拉取后台数据、与项目内事件常量对账、定位上报异常、根据 Countly crash 链接定位线上崩溃。
+自建 Countly：`https://analytics.jzj.plus`，**一个实例挂多个 App**（玩清单 `flutter_todo`、笔笔记账 `flutter_bbjz` …）。本 Skill 用于通过 **Read API** 拉取后台数据、与项目内事件常量对账、定位上报异常、根据 Countly crash 链接定位线上崩溃，以及经崩溃管理接口将**明确指定的** crash group 标记为已解决或取消解决。
 
 各 App 客户端的事件清单与 segmentation 字段以**该项目仓库内**的 `docs/countly_events.md` 为准。
 
@@ -91,7 +91,22 @@ cp "$SKILL_DIR/config.example.env" ~/.config/ai-ignore-config/flutter_bbjz/count
 | `/o/compare/events` | 多事件对比（≤ 10 个） | `events=<JSON array>` | [link](https://api.count.ly/reference/ocompareevents) |
 | `/o/users/all` | 全量用户（要求**管理员** api_key） | `api_key=<admin>` | [link](https://api.count.ly/reference/ousersall) |
 
-### 2.2 写 API（仅供查阅，**不要从脚本写入**）
+### 2.2 崩溃组管理写接口（Dashboard 内部接口）
+
+与 SDK 事件写入（`app_key` + checksum）不同，Dashboard 标记崩溃解决/取消解决走管理鉴权（与 Read API 共用同一份 `auth_token` / `api_key` 和 `app_id`），**不受 `setParameterTamperingProtectionSalt` 限制**：
+
+| Endpoint | 用途 | 关键参数 | 本实例典型返回 |
+|---|---|---|---|
+| `GET /i/crashes/resolve` | 将指定 crash group 标记为已解决（`is_resolved=true`，记录 `resolved_version`） | `auth_token`、`app_id`、`args={"crash_id":"<id>","app_id":"<app_id>"}` | `{"<crash_id>":"<latest_version>"}` |
+| `GET /i/crashes/unresolve` | 将指定 crash group 取消解决（`is_resolved=false`） | 同上 | `{"result":"Success"}` |
+
+**安全约束（必须遵守）**：
+
+- **仅在用户明确点名目标 crash group（ID 或 Dashboard 链接）时执行**，严禁批量盲标或顺手修改未点名的其他崩溃组。
+- 必须走 `scripts/countly_query.sh crash-resolve` / `crash-unresolve`，不要手拼 curl 或加 `-k` 绕过 TLS。
+- 脚本内置三道护栏：① 传入完整 Dashboard URL 时核对 URL 中的 `app_id` 与 `COUNTLY_APP_ID` 一致，防止跨 App 误改；② 写入前先查只读详情确认崩溃组存在；③ 写入后再查只读详情复核 `is_resolved` 确实变为目标状态。
+
+### 2.3 SDK 写 API（仅供查阅，**不要从脚本写入**）
 
 `POST https://analytics.jzj.plus/i?app_key=<key>&device_id=<id>&events=<JSON>...`
 
@@ -99,7 +114,7 @@ cp "$SKILL_DIR/config.example.env" ~/.config/ai-ignore-config/flutter_bbjz/count
 这些 App 都启用了 `setParameterTamperingProtectionSalt`，**直接 curl 写入会被服务端拒** (`Request does not match checksum`)；要灌测试数据请走 SDK 或在 Dashboard 关闭防篡改。
 官方文档：<https://api.count.ly/reference/i>
 
-### 2.3 period 参数标准值
+### 2.4 period 参数标准值
 
 官方所有支持 `period` 的方法都接受：
 
@@ -167,8 +182,16 @@ bash "$SKILL_DIR/scripts/countly_query.sh" summary --from 2026-04-29 --to 2026-0
 bash "$SKILL_DIR/scripts/countly_query.sh" views
 bash "$SKILL_DIR/scripts/countly_query.sh" views --period 7days --limit 20
 
-# 临时查另一个 App，不用切目录：--config 放哪都行，前后均可
+# 7. 标记指定 crash group 为已解决 / 取消解决（写操作：仅在明确点名目标崩溃组时使用）
+bash "$SKILL_DIR/scripts/countly_query.sh" crash-resolve \
+  'https://analytics.jzj.plus/dashboard#/69ddec1f1497fce717232422/crashes/d5a509fab2c842f31a24a2ef772cf54013f72dc9'
+bash "$SKILL_DIR/scripts/countly_query.sh" crash-resolve d5a509fab2c842f31a24a2ef772cf54013f72dc9
+bash "$SKILL_DIR/scripts/countly_query.sh" crash-unresolve d5a509fab2c842f31a24a2ef772cf54013f72dc9
+
+# 临时查/操作另一个 App，不用切目录：--config 放哪都行，前后均可
 bash "$SKILL_DIR/scripts/countly_query.sh" views --config ~/.config/ai-ignore-config/flutter_bbjz/countly.env
+bash "$SKILL_DIR/scripts/countly_query.sh" crash-resolve d5a509fab2c842f31a24a2ef772cf54013f72dc9 \
+  --config ~/.config/ai-ignore-config/flutter_todo/countly.env
 ```
 
 若未配置 `countly.env`，脚本会提示创建路径。不要用 curl 手贴 token；统一走脚本。
@@ -216,6 +239,7 @@ https://analytics.jzj.plus/dashboard#/69ddec1f1497fce717232422/crashes/<crash_gr
 4. 判断 crash 是否线上优先级高：`users >= 3` 或当前/最新版本复现优先；`users == 1` 且 reports 很高可能是开发机或单用户重复触发，但仍应修明显的空指针、越界、组件缺失等问题。
 5. 修复时优先做最小闭环：崩溃入口要能容错或回退，不要让 broadcast receiver、widget provider、startup、notification callback 这类系统入口因为可选数据缺失直接崩。
 6. 验证优先跑和改动面匹配的命令。例如 Android/Kotlin crash 先跑 `./gradlew :app:compileDebugKotlin`；Dart 逻辑再跑 `fvm flutter analyze` / 相关测试。若全量 analyze 因既有问题失败，要说明失败点不是本次改动。
+7. 当修复上线并确认新版本不再复发、且用户明确要求关闭该崩溃组时，运行 `bash "$SKILL_DIR/scripts/countly_query.sh" crash-resolve '<url-or-id>'` 在 Countly 后台标记已解决（不要未经点名顺手改动其他崩溃组；若误标可用 `crash-unresolve '<url-or-id>'` 恢复）。
 
 Countly crash group 常见字段：
 
@@ -228,7 +252,7 @@ Countly crash group 常见字段：
 | `latest_version` / `app_version` | 受影响版本 |
 | `reports` / `users` | 次数与用户数 |
 | `nonfatal` | 是否全部为 handled/nonfatal |
-| `is_resolved` | Dashboard 中是否已标记解决 |
+| `is_resolved` / `resolved_version` | Dashboard 中是否已标记解决及记录的解决版本 |
 
 > `crash` 子命令对单个 group 改用 `method=crashes&group=<id>` 拉**详情文档**，因此除上表外还会输出（脚本已按数量倒序聚合）：
 >
@@ -306,5 +330,5 @@ ohos_probe_checksum_event 4                 ✗         ✓     <- 后台残留�
 ## 7. 何时**不要**用本 Skill
 
 - 用户问的是「怎么加一条新打点」→ 走正常代码改动，最多读本 Skill 第 5 节确认命名规范
-- 用户问的是 Countly SDK 本身的 API 用法 → 查 `packages/countly_flutter/` 或官方文档，本 Skill 只覆盖 Read API
-- 写入测试事件 → 客户端被 `setParameterTamperingProtectionSalt` 强校验，从 curl 发 `/i` 会被拒（`Request does not match checksum`），不要尝试用 Read API 凭据写入
+- 用户问的是 Countly SDK 本身的 API 用法 → 查 `packages/countly_flutter/` 或官方文档，本 Skill 只覆盖后台查询与 crash group 状态管理接口
+- 写入测试事件 → 客户端 SDK 上报接口 `/i?app_key=...` 被 `setParameterTamperingProtectionSalt` 强校验，从 curl 发会被拒（`Request does not match checksum`），不要尝试用 Read API 凭据灌测试数据（仅 `/i/crashes/resolve` / `/i/crashes/unresolve` 属于后台管理接口，可用本脚本操作）
