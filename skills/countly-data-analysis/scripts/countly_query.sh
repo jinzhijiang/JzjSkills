@@ -1,10 +1,11 @@
 #!/usr/bin/env bash
-# Countly Read & Crash-Management API helper (self-hosted analytics.jzj.plus).
+# Countly Read & Management API helper (self-hosted analytics.jzj.plus).
 # Requires: bash, curl, python3.
 #
 # Usage:
 #   countly_query.sh list
 #   countly_query.sh event <name> [period]
+#   countly_query.sh event-delete <event_key>
 #   countly_query.sh range <name> <YYYY-MM-DD> <YYYY-MM-DD>
 #   countly_query.sh views [--period 30days] [--limit 100]
 #   countly_query.sh summary [--from YYYY-MM-DD --to YYYY-MM-DD]
@@ -546,6 +547,118 @@ cmd_crash_unresolve() {
   _crash_mutate unresolve "$@"
 }
 
+# Permanently delete a single custom event via Dashboard management API:
+#   GET /i/events/delete_events?auth_token=...&app_id=...&events=["<event_key>"]
+# IRREVERSIBLE: drops the event's aggregate collection and metadata.
+# Built-in guardrails:
+#   1. Only one explicit event key per call (no bulk deletion).
+#   2. Refuses internal Countly events ([CLY]_*).
+#   3. Pre-checks existence via read-only get_events before deleting.
+#   4. Post-checks removal via read-only get_events after deleting.
+cmd_event_delete() {
+  local event_key="${1:-}"
+  if [[ -z "${event_key}" || $# -gt 1 ]]; then
+    echo "usage: countly_query.sh event-delete <event_key>" >&2
+    exit 2
+  fi
+  if [[ "${event_key}" =~ ^[[:space:]]*$ ]]; then
+    echo "error: event_key must not be blank" >&2
+    exit 2
+  fi
+  if [[ "${event_key}" == "[CLY]_"* ]]; then
+    echo "error: refusing to delete internal Countly event: ${event_key}" >&2
+    exit 2
+  fi
+
+  # Pre-check: confirm the event currently exists in this app before deleting.
+  local before_raw before_count
+  before_raw="$(_query get_events)"
+  before_count="$(python3 -c '
+import json, sys
+key, app_id = sys.argv[1], sys.argv[2]
+try:
+    d = json.load(sys.stdin)
+except Exception as e:
+    print(f"error: failed to parse get_events response: {e}", file=sys.stderr)
+    sys.exit(1)
+if not isinstance(d, dict) or not isinstance(d.get("list"), list):
+    msg = d.get("result") if isinstance(d, dict) else None
+    print(f"error: failed to list events for app {app_id}", file=sys.stderr)
+    if msg:
+        print(f"  server: {msg}", file=sys.stderr)
+    sys.exit(3)
+events = d["list"]
+if key not in events:
+    print(f"error: event not found in app {app_id}: {key}", file=sys.stderr)
+    sys.exit(3)
+print(len(events))
+' "${event_key}" "${APP_ID}" <<< "${before_raw}")"
+
+  local events_json write_url raw_with_status write_body
+  events_json="$(python3 -c 'import json, sys; print(json.dumps([sys.argv[1]]))' "${event_key}")"
+  write_url="$(_write_base)/events/delete_events"
+
+  raw_with_status="$(curl -sS -w $'\n%{http_code}' -G "${write_url}" \
+    --data-urlencode "auth_token=${TOKEN}" \
+    --data-urlencode "app_id=${APP_ID}" \
+    --data-urlencode "events=${events_json}")"
+
+  write_body="$(python3 -c '
+import json, sys
+raw = sys.stdin.read().rstrip("\r\n")
+body, sep, code_str = raw.rpartition("\n")
+if not sep or not code_str.strip().isdigit():
+    print(f"error: unexpected response format: {raw}", file=sys.stderr)
+    sys.exit(1)
+code = int(code_str.strip())
+try:
+    data = json.loads(body)
+except Exception:
+    print(f"error: HTTP {code} non-JSON response: {body.strip()}", file=sys.stderr)
+    sys.exit(1)
+if code < 200 or code >= 300:
+    msg = data.get("result") if isinstance(data, dict) else body.strip()
+    print(f"error: HTTP {code}: {msg}", file=sys.stderr)
+    sys.exit(3)
+if not isinstance(data, dict) or not isinstance(data.get("result"), str) or data["result"].lower() != "success":
+    msg = data.get("result") if isinstance(data, dict) and "result" in data else body.strip()
+    print(f"error: {msg}", file=sys.stderr)
+    sys.exit(3)
+print(body.strip())
+' <<< "${raw_with_status}")"
+
+  # Post-check: re-read get_events via Read API to verify the event was removed.
+  local after_raw
+  after_raw="$(_query get_events)"
+  python3 -c '
+import json, sys
+key, before_count, write_resp, app_id = sys.argv[1:5]
+try:
+    d = json.load(sys.stdin)
+except Exception as e:
+    print(f"error: failed to parse post-delete get_events response: {e}", file=sys.stderr)
+    sys.exit(1)
+if not isinstance(d, dict) or not isinstance(d.get("list"), list):
+    msg = d.get("result") if isinstance(d, dict) else None
+    print(f"error: could not re-read events after delete: {key}", file=sys.stderr)
+    if msg:
+        print(f"  server: {msg}", file=sys.stderr)
+    sys.exit(3)
+events = d["list"]
+removed = key not in events
+print("event:            {}".format(key))
+print("app_id:           {}".format(app_id))
+print("action:           delete")
+print("events_before:    {}".format(before_count))
+print("events_after:     {}".format(len(events)))
+print("removed:          {}".format("true" if removed else "false"))
+print("server_response:  {}".format(write_resp))
+if not removed:
+    print(f"error: event still present in get_events after delete: {key}", file=sys.stderr)
+    sys.exit(3)
+' "${event_key}" "${before_count}" "${write_body}" "${APP_ID}" <<< "${after_raw}"
+}
+
 # Pull event constants from lib/core/services/countly_service.dart
 # (matches: static const String eventXxx = '...';).
 _code_events() {
@@ -666,9 +779,10 @@ main() {
 
   local sub="${1:-}"
   case "${sub}" in
-    list)     shift; cmd_list "$@" ;;
-    event)    shift; cmd_event "$@" ;;
-    range)    shift; cmd_range "$@" ;;
+    list)            shift; cmd_list "$@" ;;
+    event)           shift; cmd_event "$@" ;;
+    event-delete)    shift; cmd_event_delete "$@" ;;
+    range)           shift; cmd_range "$@" ;;
     views)           shift; cmd_views "$@" ;;
     crash)           shift; cmd_crash "$@" ;;
     crash-resolve)   shift; cmd_crash_resolve "$@" ;;
@@ -676,11 +790,12 @@ main() {
     summary)         shift; cmd_summary "$@" ;;
     "" | -h | --help)
       cat <<USAGE
-Countly Read & Crash-Management API helper (analytics.jzj.plus)
+Countly Read & Management API helper (analytics.jzj.plus)
 
 Commands:
   list                                    List registered events + their segmentation keys
   event <name>                            Show total count + recent daily breakdown (all history)
+  event-delete <event_key>                Permanently delete a single custom event (/i/events/delete_events)
   range <name> <YYYY-MM-DD> <YYYY-MM-DD>  Count an event in an inclusive date window
   views [--period 30days] [--limit 100]   List page views (name / total / unique / avg duration)
   crash <dashboard-url-or-crash-group-id> Fetch crash group summary + stack trace
@@ -697,6 +812,12 @@ Options:
                     ~/.config/ai-ignore-config/<git-repo-name>/countly.env
                   One Countly instance hosts several apps, so credentials are kept
                   per project — a shared default would silently query the wrong app.
+
+NOTE on event-delete:
+      This is an IRREVERSIBLE WRITE operation via /i/events/delete_events that permanently
+      drops the event's aggregate data and metadata. Only run it on a single custom event
+      explicitly named by the user. Refuses [CLY]_* internal events, verifies the event
+      exists before deleting, and re-reads get_events afterward to confirm removal.
 
 NOTE on crash-resolve / crash-unresolve:
       These are WRITE operations via Dashboard management endpoints (/i/crashes/*).

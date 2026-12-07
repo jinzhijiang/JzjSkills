@@ -1,11 +1,11 @@
 ---
 name: countly-data-analysis
-description: Query, analyze, and manage Countly analytics/crash data via the self-hosted API at analytics.jzj.plus (multi-app：玩清单 flutter_todo、笔笔记账 flutter_bbjz 等). Use whenever the user asks about Countly, 打点 / 埋点数据、事件上报情况、页面浏览 views、crash 崩溃链接、标记崩溃已解决/取消解决、analytics.jzj.plus、validating tracking events, checking event counts, comparing code-declared events with server-side data, diagnosing why an event has zero / abnormally high traffic, fixing a bug from a Countly crash URL, or resolving/unresolving a crash group in Countly.
+description: Query, analyze, and manage Countly analytics/crash data via the self-hosted API at analytics.jzj.plus (multi-app：玩清单 flutter_todo、笔笔记账 flutter_bbjz 等). Use whenever the user asks about Countly, 打点 / 埋点数据、事件上报情况、删除废弃/残留自定义事件、页面浏览 views、crash 崩溃链接、标记崩溃已解决/取消解决、analytics.jzj.plus、validating tracking events, checking event counts, comparing code-declared events with server-side data, diagnosing why an event has zero / abnormally high traffic, fixing a bug from a Countly crash URL, resolving/unresolving a crash group in Countly, or permanently deleting an explicitly named custom event in Countly.
 ---
 
 # Countly Data Analysis
 
-自建 Countly：`https://analytics.jzj.plus`，**一个实例挂多个 App**（玩清单 `flutter_todo`、笔笔记账 `flutter_bbjz` …）。本 Skill 用于通过 **Read API** 拉取后台数据、与项目内事件常量对账、定位上报异常、根据 Countly crash 链接定位线上崩溃，以及经崩溃管理接口将**明确指定的** crash group 标记为已解决或取消解决。
+自建 Countly：`https://analytics.jzj.plus`，**一个实例挂多个 App**（玩清单 `flutter_todo`、笔笔记账 `flutter_bbjz` …）。本 Skill 用于通过 **Read API** 拉取后台数据、与项目内事件常量对账、定位上报异常、根据 Countly crash 链接定位线上崩溃，以及经后台管理接口对**用户明确点名的**单个目标执行操作（将 crash group 标记为已解决/取消解决，或永久删除废弃/残留自定义事件）。
 
 各 App 客户端的事件清单与 segmentation 字段以**该项目仓库内**的 `docs/countly_events.md` 为准。
 
@@ -91,20 +91,24 @@ cp "$SKILL_DIR/config.example.env" ~/.config/ai-ignore-config/flutter_bbjz/count
 | `/o/compare/events` | 多事件对比（≤ 10 个） | `events=<JSON array>` | [link](https://api.count.ly/reference/ocompareevents) |
 | `/o/users/all` | 全量用户（要求**管理员** api_key） | `api_key=<admin>` | [link](https://api.count.ly/reference/ousersall) |
 
-### 2.2 崩溃组管理写接口（Dashboard 内部接口）
+### 2.2 后台管理写接口（Dashboard 内部接口）
 
-与 SDK 事件写入（`app_key` + checksum）不同，Dashboard 标记崩溃解决/取消解决走管理鉴权（与 Read API 共用同一份 `auth_token` / `api_key` 和 `app_id`），**不受 `setParameterTamperingProtectionSalt` 限制**：
+与 SDK 事件写入（`app_key` + checksum）不同，以下 Dashboard 管理接口走管理鉴权（与 Read API 共用同一份 `auth_token` / `api_key` 和 `app_id`），**不受 `setParameterTamperingProtectionSalt` 限制**：
 
 | Endpoint | 用途 | 关键参数 | 本实例典型返回 |
 |---|---|---|---|
 | `GET /i/crashes/resolve` | 将指定 crash group 标记为已解决（`is_resolved=true`，记录 `resolved_version`） | `auth_token`、`app_id`、`args={"crash_id":"<id>","app_id":"<app_id>"}` | `{"<crash_id>":"<latest_version>"}` |
 | `GET /i/crashes/unresolve` | 将指定 crash group 取消解决（`is_resolved=false`） | 同上 | `{"result":"Success"}` |
+| `GET /i/events/delete_events` | **不可逆**：永久删除指定自定义事件（丢弃事件聚合表与 `countly.events` 元数据） | `auth_token`、`app_id`、`events=["<event_key>"]` | `{"result":"Success"}` |
 
 **安全约束（必须遵守）**：
 
-- **仅在用户明确点名目标 crash group（ID 或 Dashboard 链接）时执行**，严禁批量盲标或顺手修改未点名的其他崩溃组。
-- 必须走 `scripts/countly_query.sh crash-resolve` / `crash-unresolve`，不要手拼 curl 或加 `-k` 绕过 TLS。
-- 脚本内置三道护栏：① 传入完整 Dashboard URL 时核对 URL 中的 `app_id` 与 `COUNTLY_APP_ID` 一致，防止跨 App 误改；② 写入前先查只读详情确认崩溃组存在；③ 写入后再查只读详情复核 `is_resolved` 确实变为目标状态。
+- **仅在用户明确点名目标时执行**：`crash-resolve` / `crash-unresolve` 仅针对用户点名的单个 crash group（ID 或 Dashboard 链接）；`event-delete` 仅针对用户**明确点名事件名**的单个自定义事件。严禁批量盲标、批量清理、模糊匹配或顺手改动未点名的任何数据。
+- **`event-delete` 为不可逆破坏性操作**：删除后无法通过接口恢复历史聚合数据与分段元数据；执行前必须确认目标 `app_id` 与事件名完全匹配（尤其是多 App 场景下的 `--config`）。
+- 必须走 `scripts/countly_query.sh` 对应子命令，不要手拼 curl 或加 `-k` 绕过 TLS。
+- 脚本内置护栏：
+  - `crash-resolve` / `crash-unresolve`：① 传入完整 Dashboard URL 时核对 URL 中的 `app_id` 与 `COUNTLY_APP_ID` 一致，防止跨 App 误改；② 写入前先查只读详情确认崩溃组存在；③ 写入后再查只读详情复核 `is_resolved` 确实变为目标状态。
+  - `event-delete`：① 单次仅允许传入 1 个显式事件名（拒绝多参/空参）；② 禁止删除 `[CLY]_*` 内部事件；③ 删除前先调只读 `get_events` 核验该事件在目标 App 中存在；④ 删除后再调只读 `get_events` 复核该事件确已移除。
 
 ### 2.3 SDK 写 API（仅供查阅，**不要从脚本写入**）
 
@@ -188,9 +192,14 @@ bash "$SKILL_DIR/scripts/countly_query.sh" crash-resolve \
 bash "$SKILL_DIR/scripts/countly_query.sh" crash-resolve d5a509fab2c842f31a24a2ef772cf54013f72dc9
 bash "$SKILL_DIR/scripts/countly_query.sh" crash-unresolve d5a509fab2c842f31a24a2ef772cf54013f72dc9
 
+# 8. 永久删除指定废弃/残留自定义事件（不可逆写操作：仅在用户明确点名事件名时使用）
+bash "$SKILL_DIR/scripts/countly_query.sh" event-delete legacy_debug_event
+
 # 临时查/操作另一个 App，不用切目录：--config 放哪都行，前后均可
 bash "$SKILL_DIR/scripts/countly_query.sh" views --config ~/.config/ai-ignore-config/flutter_bbjz/countly.env
 bash "$SKILL_DIR/scripts/countly_query.sh" crash-resolve d5a509fab2c842f31a24a2ef772cf54013f72dc9 \
+  --config ~/.config/ai-ignore-config/flutter_todo/countly.env
+bash "$SKILL_DIR/scripts/countly_query.sh" event-delete legacy_debug_event \
   --config ~/.config/ai-ignore-config/flutter_todo/countly.env
 ```
 
@@ -323,12 +332,12 @@ ohos_probe_checksum_event 4                 ✗         ✓     <- 后台残留�
 
 ## 6. Dashboard 操作提醒（非脚本能做的）
 
-- **删除残留事件**：Dashboard → 选 App → Data Manager → Events → 删除
+- **批量管理 / 重命名 / 隐藏事件**：Dashboard → 选 App → Data Manager → Events（单个明确点名的残留自定义事件可直接用 `countly_query.sh event-delete <event_key>` 永久删除）
 - **生成长期 API Key**（替代会过期的 auth_token）：Dashboard → User Profile → API Key
 - **查 Funnel / Retention 等高级分析**：需在 Dashboard UI 配置，不在 Read API 范围
 
 ## 7. 何时**不要**用本 Skill
 
 - 用户问的是「怎么加一条新打点」→ 走正常代码改动，最多读本 Skill 第 5 节确认命名规范
-- 用户问的是 Countly SDK 本身的 API 用法 → 查 `packages/countly_flutter/` 或官方文档，本 Skill 只覆盖后台查询与 crash group 状态管理接口
-- 写入测试事件 → 客户端 SDK 上报接口 `/i?app_key=...` 被 `setParameterTamperingProtectionSalt` 强校验，从 curl 发会被拒（`Request does not match checksum`），不要尝试用 Read API 凭据灌测试数据（仅 `/i/crashes/resolve` / `/i/crashes/unresolve` 属于后台管理接口，可用本脚本操作）
+- 用户问的是 Countly SDK 本身的 API 用法 → 查 `packages/countly_flutter/` 或官方文档，本 Skill 只覆盖后台查询、crash group 状态管理与单个自定义事件删除接口
+- 写入测试事件 → 客户端 SDK 上报接口 `/i?app_key=...` 被 `setParameterTamperingProtectionSalt` 强校验，从 curl 发会被拒（`Request does not match checksum`），不要尝试用 Read API 凭据灌测试数据（仅 `/i/crashes/resolve`、`/i/crashes/unresolve`、`/i/events/delete_events` 属于后台管理接口，可用本脚本按单目标安全约束操作）
