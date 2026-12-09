@@ -1,15 +1,21 @@
 #!/usr/bin/env python3
-"""通过 ego-browser（Ego Lite）向网页 <input type=file> 上传本地文件。
+"""极端自定义文件上传控件兜底脚本（依托 ego-browser / Ego Lite）。
+
+日常网页文件上传请直接使用 ego-browser 原生通道（`page.setInputFiles()` 或
+`page.waitForFileChooser()` + `chooser.setFiles()`），无需调用本脚本。
+本脚本用于原生直传失效、需要多 input 盘点打标与 `--expect-url` 防误传，或需要分块
+SHA-256 注入 / 同源 iframe 构造 / 自定义文件名与 MIME 等极端兜底场景。
 
 支持三种模式（省略 --mode 时按参数自动选择，失败不静默重复上传）：
-  1. native  （默认，提供 --selector）：调用 `page.setInputFiles(selector, paths)`，
-     原生直绑本地绝对路径，无 base64 开销，支持任意大文件、隐藏 input、开放 shadow root 及 iframe。
-  2. chooser （提供 --trigger）：先 `page.waitForFileChooser()` 再点击触发按钮并 `chooser.setFiles(paths)`，
+  1. native  （提供 --selector）：对 `page.setInputFiles(selector, paths)` 的受控封装，
+     附加 `--expect-url` 校验与本地文件 SHA-256 统一 JSON 回执。
+  2. chooser （提供 --trigger）：对 `page.waitForFileChooser()` + `chooser.setFiles(paths)` 的受控封装，
      适用于点击后才动态创建 file input 的上传控件。
-  3. inject  （提供 --iframe / --stage-only / --name / --type / --key，或省略 --selector，
+  3. inject  （兜底核心；提供 --iframe / --stage-only / --name / --type / --key，或省略 --selector，
      或显式 --mode inject）：在 ego-browser 内置 Node.js 中读文件，分块经 `page.evaluate()` 写入
      `window.__cfu.buf[key]`，页面内拼回 `File` 并核对 SHA-256，再通过 `DataTransfer` 注入并异步派发
-     `input`/`change` 事件，适用于同源 iframe 或需要自定义文件名/MIME/仅暂存的特殊控件。
+     `input`/`change` 事件，适用于同源 iframe、原生 `setInputFiles` 未触发上传逻辑、同步 `change` 超时，
+     或需要自定义文件名/MIME/仅暂存的极端自定义控件。
 
 另提供两个辅助动作：
   - --list-inputs：列出当前页（或同源 --iframe 内）所有 input[type=file] 及其上下文。
@@ -587,7 +593,7 @@ def parse_output(stdout: str, stderr: str) -> tuple[dict | None, list[str]]:
 
 def build_parser() -> argparse.ArgumentParser:
     ap = argparse.ArgumentParser(
-        description="通过 ego-browser（Ego Lite）向网页 <input type=file> 上传本地文件"
+        description="极端自定义文件上传控件兜底脚本（依托 ego-browser；日常上传请直接使用原生 setInputFiles / waitForFileChooser）"
     )
     ap.add_argument("--space", required=True, help="ego-browser TaskSpace 数字 ID 或精确名称（如 7）")
     ap.add_argument("--page", help="TaskSpace 内的托管 Page 标签（如 p1）；仅 1 个托管页时可省略")

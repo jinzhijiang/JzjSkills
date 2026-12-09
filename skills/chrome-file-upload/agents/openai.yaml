@@ -1,4 +1,4 @@
 interface:
-  display_name: "Chrome File Upload"
-  short_description: "用 ego-browser 向网页 <input type=file> 上传任意大小本地文件，支持原生直传、动态选择框与分块 SHA-256 注入"
-  default_prompt: "Use $chrome-file-upload to upload this local file into the page's file input via ego-browser."
+  display_name: "Chrome File Upload (Fallback)"
+  short_description: "极端自定义上传控件兜底：日常上传直接走 ego-browser 原生 setInputFiles / waitForFileChooser，本 skill 仅处理原生失效、同源 iframe、分块 SHA-256 注入、Element Plus 排障与本地 CORS 回环"
+  default_prompt: "Use $chrome-file-upload as a fallback when ego-browser's native setInputFiles / waitForFileChooser cannot trigger a custom file upload control."

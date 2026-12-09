@@ -1,6 +1,6 @@
 # 备用方案：本地 CORS 服务 + 页面 fetch（回环）
 
-> **默认不用。** 主路径是 `SKILL.md` 中的 `ego-browser` 原生 `page.setInputFiles()` / `waitForFileChooser()`，次路径是 `scripts/ego_upload.py --mode inject`（分块写入 + SHA-256 校验）。只有在上述路径都不可用（例如目标控件只能接受页面 JS 构造的 `File` 且文件极大不适合 base64 分块，或所处环境仅支持执行页面 JS、没有 `ego-browser` 文件绑定能力）时，才退回这里。
+> **默认不用。** 日常网页文件上传请直接走 `ego-browser` 原生通道（`page.setInputFiles()` / `page.waitForFileChooser()` + `chooser.setFiles()`）；极端自定义控件优先走 `SKILL.md` 中的 `scripts/ego_upload.py --mode inject`（分块写入 + SHA-256 校验）。只有在上述路径都不可用（例如目标控件只能接受页面 JS 构造的 `File` 且文件极大不适合 base64 分块，或所处环境仅支持执行页面 JS、没有 `ego-browser` 文件绑定能力）时，才退回这里。
 
 让页面**自己**从本地 HTTP 服务拉取文件，再用 JS 构造 `File` 塞进 `<input type=file>`，文件字节不经过脚本参数或 base64 编码。
 
